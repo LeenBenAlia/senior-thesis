@@ -1,0 +1,539 @@
+\documentclass[11pt]{article}
+\usepackage[margin=1in]{geometry}
+\usepackage{amsmath,amssymb,amsthm}
+\usepackage{graphicx}
+\usepackage{xcolor}
+\usepackage{lmodern}
+\usepackage[T1]{fontenc}
+\usepackage{microtype}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{enumitem}
+\usepackage[authoryear,round]{natbib}
+\usepackage[colorlinks=true,linkcolor=black,citecolor=blue!60!black,urlcolor=blue!60!black]{hyperref}
+\usepackage{caption}
+\usepackage{float}
+\captionsetup{font=small}
+\setlength{\parskip}{0.3em}
+
+\newcommand{\E}{\mathbb{E}}
+\newcommand{\Q}{\mathbb{Q}}
+\renewcommand{\P}{\mathbb{P}}
+\newtheorem{proposition}{Proposition}
+
+\title{Modeling and Hedging Autocallable Structured Notes\\[0.3em]
+\large Final Fall Report}
+\author{Leen Bou Alia}
+\date{December 15, 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Autocallable notes are the dominant product in the equity-linked structured note market, yet their early-redemption feature makes their value strongly dependent on the assumed dynamics of the underlying. A Heston local-stochastic volatility (LSV) model and the industry-standard local volatility (LV) model reproduce the same vanilla option prices but can disagree materially on autocallable prices, and the existing literature compares these prices at inception while leaving hedging open. This thesis studies how the choice between LV and LSV dynamics affects the fair coupon of single-asset autocallables, the cost and risk of hedging them, and whether a semi-static hedge chosen by conic optimization reduces the resulting model risk. This report formalizes the product and the models, describes and validates a complete Monte Carlo and finite-difference pricing pipeline, documents the OptionMetrics data pipeline, and presents first results for SPX on January 23, 2020. On that date, the LSV fair coupon of a one-year quarterly autocallable is 112 bp per annum lower than the LV coupon, which is equivalent to a value gap of 51 bp of notional. In a first cross-model experiment, an issuer who prices and delta-hedges with LV while the market follows LSV loses 53 bp of notional on average, consistent with the pricing gap, and faces a hedging-error standard deviation 2.6 times larger and a 5\% expected shortfall 3.8 times larger than under correct specification.
+\end{abstract}
+
+%=====================================================================
+\section{Introduction}
+%=====================================================================
+
+Equity-linked structured notes are unsecured debt obligations of an issuing bank whose payments depend on the performance of an equity, an index, or a basket. They are sold to institutional clients such as pension and insurance funds and, increasingly, to retail investors through wealth-management channels, registered investment advisors, and brokers. The \emph{barrier reverse convertible} (BRC) is a typical yield-enhancement structure: it can be decomposed into a zero-coupon bond, a stream of fixed coupons, and a short \emph{down-and-in put} on the underlying, that is, a put option that the investor has implicitly sold to the issuer and that only becomes active if the underlying falls below a pre-specified \emph{knock-in barrier} \citep{farkas2022}. An \emph{autocallable} adds an early-redemption rule: on a set of \emph{observation dates}, if the underlying closes at or above the \emph{autocall level}, the note is redeemed immediately at par together with the coupon due \citep{deng2011, farkas2022}. In exchange for bearing the downside of the short put and the risk that the note, and with it the stream of coupons, terminates early, the investor receives a coupon well above prevailing bond yields. Figure~\ref{fig:paths} illustrates the three possible outcomes of a one-year note, and Section~\ref{sec:product} defines all contract terms formally.
+
+\begin{figure}[!htb]
+\centering
+\includegraphics[width=0.82\textwidth]{figs/paths.png}
+\caption{Illustrative paths for a one-year autocallable with quarterly observation dates, an autocall level at 100\% of $S_0$, and a knock-in barrier at 80\% checked at maturity. Path 1 is called on the second observation date; path 2 survives to maturity above the barrier and repays par; path 3 ends below the barrier, and the investor's loss mirrors that of the underlying.}
+\label{fig:paths}
+\end{figure}
+
+Autocallables are a young product that has become the core of the structured note market (Table~\ref{tab:market}). In 2025, autocallable and callable notes accounted for an estimated 52\% of US structured product issuance (US\$116bn of a record US\$224bn) and 57\% of issuance outside the US \citep{spi2026}. Growth has come with losses. Leading issuers have reported significant trading losses on autocallable books, prompting some to reconsider the business \citep{farkas2022}, and practitioners have pointed to mispriced volatility re-hedging costs as a cause \citep{sherif2019}. Because issuers compete on the coupon they can offer, a modeling assumption that understates hedging costs by 50 to 100 basis points can turn a book of apparently profitable trades into a loss-making one \citep{farkas2022}.
+
+\begin{table}[!htb]
+\centering\small
+\begin{tabular}{p{2.0cm}p{8.4cm}p{3.6cm}}
+\toprule
+Period & Statistic & Source\\
+\midrule
+Aug.\ 2003 & First US autocallable on record (BNP Paribas) & \citet{deng2011}\\
+2007--2010 & Number of US issues rises sharply in 2007, then grows about 40\% per year & \citet{deng2011}\\
+H1 2010 & More than 2,500 autocallables issued in the US & \citet{deng2011}\\
+2003--2019 & Most traded equity-linked exotic; average annual volume above EUR 100bn & \citet{salon2019}, via \citet{farkas2022}\\
+2025 & US structured product issuance reaches a record US\$224bn; autocallable and callable notes account for US\$116bn (52\%) & \citet{spi2026}\\
+2025 & Outside the US, autocallable and callable notes total US\$422bn (57\% of issuance) & \citet{spi2026}\\
+\bottomrule
+\end{tabular}
+\caption{Summary statistics on the growth of autocallable notes. The 2025 figures are industry estimates reported by Structured Products Intelligence (SPi).}
+\label{tab:market}
+\end{table}
+
+The pricing of autocallables is a modeling problem. The local volatility model of \citet{dupire1994} and \citet{dermankani1994} remains a standard tool on equity derivatives desks because it reproduces every vanilla option price by construction. Its dynamics, however, are unrealistic: LV implies that the implied volatility smile moves in the opposite direction to the underlying and that forward skews flatten, which is inconsistent with observed markets \citep{hagan2002, rebonato2004}. Stochastic volatility models such as \citet{heston1993} have more realistic dynamics but cannot fit the short end of the volatility surface. The LSV model \citep{jex1999} combines the two: a stochastic variance process supplies realistic smile dynamics, and a deterministic \emph{leverage function} corrects the model so that it still matches all vanilla prices.
+
+Because LV and LSV agree on every European option, any difference between them in the price of an autocallable reflects only path-dependent features, namely forward skew and volatility-of-volatility risk. \citet{farkas2022} find that this difference is positive and economically meaningful: on SPX notes, the LSV value exceeds the LV value by tens to hundreds of basis points. The difference matters to an issuer in a specific way. A desk sets the coupon so that the note is worth par under its pricing model. If LV understates the value of the note to the investor, an LV desk offers a \emph{higher} coupon than an LSV desk for the same structure. This is commercially attractive, but if the market follows LSV-type dynamics, the desk has given away value that will appear as hedging losses over the life of the trade. The relevant question for an issuer is therefore the trade-off between coupon competitiveness, hedging cost, and model risk. The pricing side of this trade-off is documented by \citet{farkas2022}; the hedging side is explicitly left open, and it is the focus of this thesis.
+
+\paragraph{Approach and contribution.} This thesis calibrates LV and Heston LSV models to the same arbitrage-free implied volatility surface of SPX options from OptionMetrics, prices autocallables by Monte Carlo simulation and finite differences, and studies hedging in controlled simulation experiments in which the model used by the issuer and the model generating the market can differ. The contribution relative to \citet{farkas2022} is threefold: (i) a quantification of the hedging cost and hedging risk caused by model misspecification, rather than of price differences alone; (ii) a decomposition of hedging errors by contract outcome (early call, maturity above the barrier, knock-in); and (iii) a semi-static hedge in listed options chosen by conic optimization to be robust across both models. The results matter to issuers, who set coupons and reserve for model risk, and to investors and regulators, since the coupon an investor is offered depends on which model the issuer uses.
+
+\subsection{Research questions}
+
+The midterm research questions mixed calibrated-model simulation with empirical analysis. All three questions are now posed within a single framework: both models are calibrated to the same market surface on a given date, and every quantity is computed by simulation under explicitly specified dynamics. Historical data enter only through calibration and, in RQ2, through a bootstrap of historical paths used as a model-free stress test.
+
+\begin{enumerate}[label=\textbf{RQ\arabic*.}, leftmargin=3.2em]
+\item \textbf{Pricing.} For single-asset autocallables on US equity indices, how large is the difference in fair coupon and value between LV and Heston LSV models calibrated to the same vanilla surface, and how does it depend on (a) contract features (tenor, observation frequency, barrier levels, step-down autocall levels), (b) the parameters of the stochastic-variance component (vol-of-variance $\eta$, spot--variance correlation $\rho$, mean reversion $\kappa$), and (c) the volatility regime, measured by repeating the calibration on dates between 2017 and 2025?
+\item \textbf{Hedging under model misspecification.} When an issuer prices and hedges a note with model $A$ while the market evolves according to model $B$, for $A,B\in\{\text{LV},\text{LSV}\}$, what are the mean, dispersion, and tail of the discounted hedging error under delta and delta--vega hedging, and how do they vary with the contract outcome and the rebalancing frequency? As a robustness check outside either model, the same strategies are evaluated on block-bootstrapped historical paths of the index and its implied volatility.
+\item \textbf{Robust semi-static hedging.} Can a static portfolio of listed vanilla options, chosen by conic optimization and re-optimized on observation dates, reduce the hedging-error dispersion and tail, and the sensitivity of hedging performance to the choice of model, relative to dynamic delta and delta--vega hedging?
+\end{enumerate}
+
+\noindent A secondary output throughout is the expected life of the note, $\E^{\Q}[\tau]$, where $\tau$ is the redemption date; it determines how long the issuer carries the risk and is itself model-dependent.
+
+%=====================================================================
+\section{Literature Review}
+%=====================================================================
+
+\paragraph{Autocallable products and their valuation.} \citet{deng2011} set out a partial differential equation (PDE) framework for autocallables under Black--Scholes dynamics with issuer credit risk. They derive a closed-form solution when the call is monitored continuously, solve the discretely monitored case by finite differences, and give a probability-based alternative. Their stylized one-year note shows that adding an autocall feature lowers the note's value relative to an otherwise identical reverse convertible (\$98.39 for monthly calls and \$99.54 for continuous calls, against a \$100.00 benchmark), because the investor may lose future coupons. Other valuation approaches include an analytical Black--Scholes formula \citep{guillaume2015}, Monte Carlo schemes designed for stable Greeks \citep{friesjoshi2011, alm2013}, and a recursive static-replication method under a general Markov diffusion \citep{kimlim2019}. \citet{bouzoubaa2010} discuss the embedded risks from a structuring perspective. On the investor side, \citet{hendersonpearson2011} and \citet{bergstresser2008} document that retail structured notes are, on average, issued above the present value of their expected cash flows.
+
+\paragraph{Volatility modeling.} The LV function follows from vanilla prices through Dupire's formula \citep{dupire1994}, which in practice requires a smooth, arbitrage-free implied volatility surface. The SVI family \citep{gatheral2006} and its surface extensions SSVI \citep{gatheraljacquier2014} and eSSVI \citep{hendriksmartini2019} give parametric surfaces with tractable no-arbitrage conditions. The LSV model was introduced by \citet{jex1999}. Its leverage function follows from Gy\"ongy's mimicking theorem \citep{gyongy1986} and depends on the conditional expectation $\E[V_t\mid S_t]$, which has no closed form under Heston dynamics. It is estimated either by the particle method of \citet{guyonhl2012} or by the Monte Carlo binning approach of \citet{vanderstoep2014}. \citet{bergomi2016} gives the standard treatment of forward-skew and vol-of-vol risk and shows why LV misprices them.
+
+\paragraph{Autocallables under LSV.} \citet{farkas2022} calibrate a Heston LSV model to OptionMetrics data on SPX, NDX, DJX and RUT and compare it with LV using quasi-Monte Carlo. They find that the LSV price exceeds the LV price for almost all structures; that the difference rises with the vol-of-variance $\eta$ and falls with mean reversion $\kappa$, correlation $\rho$ and long-run variance $\theta$; and that it becomes larger in high-volatility regimes, averaging about 60 bp for a one-year SPX benchmark note over 2017--2020. For multi-asset worst-of notes, \citet{decolkuppinger2019} show that the stochastic-variance component of a multi-asset LSV model lowers the realized correlation between the underlyings (``decorrelation''), while the leverage function lowers realized volatility near the barrier; the two effects push prices in opposite directions, and their balance depends on the correlations between the variances. \citet{salon2019} proposes an add-on to LV prices for spot--volatility effects. \citet{farkas2022} state explicitly that they do not study hedging or how valuation differences evolve over the life of a trade. This gap motivates RQ2 and RQ3.
+
+\paragraph{Hedging and optimization.} Practical hedging of autocallables is dominated by vega and ``vanna'' re-hedging costs \citep{salon2019, sherif2019}. Static and semi-static replication with vanilla options goes back to \citet{derman1995}; digital coupons in particular can be approximated by tight call spreads. Optimization-based hedging includes the $\varepsilon$-arbitrage approach of \citet{bertsimas2001}, CVaR minimization \citep{rockafellar2000}, and conic formulations \citep{lobo1998, boyd2004}. \citet{buehler2019} offer a data-driven alternative (``deep hedging'') that can serve as a benchmark. Transaction costs in discrete hedging follow \citet{leland1985}. The stationary bootstrap of \citet{politisromano1994} provides a way of resampling dependent financial time series that preserves short-range dependence, which the RQ2 robustness check uses.
+
+\paragraph{Positioning.} This thesis uses the same data source, surface parametrization and LSV calibration approach as \citet{farkas2022}, so that its pricing results can be validated against theirs. It differs in moving from prices at inception to the full life of the trade: the hedge ratios each model implies, the profit and loss they generate when the model is wrong, and the extent to which option-based semi-static hedges can make performance robust to the model choice.
+
+%=====================================================================
+\section{Data}
+\label{sec:data}
+%=====================================================================
+
+\paragraph{Source.} Option data are end-of-day quotes from OptionMetrics IvyDB US, accessed through Wharton Research Data Services (WRDS) under Princeton's subscription. IvyDB is the same source used by \citet{farkas2022}. The pipeline uses four tables: the yearly option price tables \texttt{opprcd\{YYYY\}} (best bid, best offer, strike, expiry, call/put flag, settlement type, and OptionMetrics implied volatility and forward), the security price table \texttt{secprd} (index closes), the zero-coupon curve \texttt{zerocd}, and the index dividend yield table \texttt{idxdvd}. Securities are identified through \texttt{secnmd}; SPX corresponds to security identifier 108105, and NDX and RUT are retained for robustness. Tables are linked on the security identifier and the trading date.
+
+\paragraph{Coverage and validation.} Before any modeling, the coverage of every table required by the thesis was checked programmatically. Table~\ref{tab:coverage} reports the number of trading days and option quotes per year. Every full year from 2017 to 2024 contains between 250 and 253 trading days, which matches the NYSE calendar, and the three indices have identical date coverage. The 2025 table ends on August 29, 2025, which is therefore the last date of the sample. The zero curve, dividend yields, and index prices cover exactly the same 2,177 trading days from January 3, 2017 to August 29, 2025, so no merge between tables loses observations. The number of SPX quotes grows from 2.4 million in 2017 to 5.9 million in 2024, driven by the introduction of short-dated weekly and daily expiries, and NDX quotes grow fivefold for the same reason.
+
+\begin{table}[!htb]
+\centering\small
+\begin{tabular}{lccccccccc}
+\toprule
+ & 2017 & 2018 & 2019 & 2020 & 2021 & 2022 & 2023 & 2024 & 2025$^\dagger$\\
+\midrule
+Trading days (all three) & 251 & 251 & 252 & 253 & 252 & 251 & 250 & 252 & 165\\
+SPX quotes (m) & 2.39 & 3.28 & 3.57 & 4.28 & 5.15 & 4.96 & 4.77 & 5.89 & 4.07\\
+NDX quotes (m) & 0.91 & 1.20 & 1.56 & 2.50 & 3.75 & 4.37 & 5.04 & 5.01 & 2.84\\
+RUT quotes (m) & 1.06 & 1.56 & 1.96 & 1.95 & 2.17 & 2.02 & 1.72 & 2.21 & 1.33\\
+\bottomrule
+\end{tabular}
+\caption{IvyDB US coverage for SPX, NDX and RUT options. $^\dagger$2025 runs to August 29, 2025. The zero curve, index dividend yields and index prices cover the same 2,177 trading days.}
+\label{tab:coverage}
+\end{table}
+
+\paragraph{Cleaning.} Following \citet{farkas2022}, quotes are filtered as follows: (i) only out-of-the-money options are kept, calls for $K\ge F$ and puts for $K<F$, where $F$ is the forward; (ii) quotes with a best bid below twice the minimum tick (\$0.10 for SPX) are dropped; (iii) where A.M.- and P.M.-settled contracts share an expiry, only the A.M.-settled contract is kept; and (iv) strikes, stored by IvyDB in thousandths, are rescaled. Two practical issues arose in implementation. First, some numeric fields (notably the OptionMetrics forward price) are returned as text when they are missing for a whole query, so all numeric columns are explicitly coerced before filtering; without this step, the settlement filter silently matches no rows. Second, the OptionMetrics forward is not populated for every expiry, so the forward is instead implied from put--call parity: for each expiry $T$, $F(T)$ is the value of $K + e^{rT}(C(K)-P(K))$ at strikes near the money, with $r$ interpolated from \texttt{zerocd}, and the implied dividend yield is $q(T) = r - \log(F(T)/S_0)/T$. Implied volatilities are recomputed from mid prices using these forwards.
+
+\paragraph{Sample period.} The pricing study is anchored on January 23, 2020, the calibration date of \citet{farkas2022}, so that results can be compared directly. The regime analysis of RQ1(c) uses the dates studied by \citet{farkas2022} (November 3, 2017; March 17, March 31 and June 23, 2020) together with additional dates through August 2025. The bootstrap of RQ2 uses daily data from January 2017 to August 2025.
+
+\paragraph{Status of the surface used in this report.} The data pipeline is complete and validated, but the eSSVI fit to the cleaned January 23, 2020 quotes was not finalized in time for this report. The results in Section~\ref{sec:results} therefore use the eSSVI parameters that \citet{farkas2022} report for SPX on that date, combined with an assumed at-the-money volatility term structure and assumed rates (Section~\ref{sec:surface}). Every downstream component takes the surface as an input, so the results will be regenerated on the IvyDB fit without changes to the code.
+
+%=====================================================================
+\section{Methodology}
+\label{sec:method}
+%=====================================================================
+
+The methodology has four stages, each building on the last: an arbitrage-free representation of today's option prices, models of how the underlying and its volatility evolve, pricing and risk measurement of the note under each model, and hedging experiments.
+
+\subsection{Product specification and terminology}
+\label{sec:product}
+
+Consider a note with notional 1 issued at $t=0$ on an index with level $S_t$. The terms are as follows.
+
+\begin{itemize}[leftmargin=1.5em, itemsep=0.1em]
+\item \textbf{Observation dates} $0<t_1<\dots<t_n=T$, equally spaced with period $\Delta=T/n$; $T$ is the \textbf{maturity} (tenor).
+\item \textbf{Autocall level} $H_i S_0$ on date $t_i$, $i<n$. If $S_{t_i}\ge H_iS_0$, the note is redeemed early (``called'') at par. A \textbf{step-down} note has $H_i$ decreasing in $i$.
+\item \textbf{Coupon} $Y$, quoted per annum, of which $Y\Delta$ is paid on each observation date while the note is alive. More general notes pay the coupon only if $S_{t_i}$ exceeds a \textbf{coupon barrier}, and \textbf{memory} notes then pay any missed coupons once the barrier is next exceeded; the benchmark note has no coupon barrier.
+\item \textbf{Knock-in barrier} $B S_0$. A \textbf{European} barrier is checked only at $T$; an \textbf{American} barrier is checked continuously. If the note survives to $T$ and the barrier has been breached, the investor is repaid $S_T/(KS_0)$ instead of par, where $K$ is the put strike and $1/K$ the \textbf{gearing}.
+\end{itemize}
+
+\noindent Let $\tau=\min\{t_i: i<n,\ S_{t_i}\ge H_iS_0\}\wedge T$ be the redemption date. With a deterministic short rate $r$ and the European barrier used throughout, the discounted cash flows to the investor are
+\begin{equation}
+\Pi(Y) \;=\; \sum_{i:\, t_i\le \tau} e^{-rt_i}\,Y\Delta \;+\; e^{-r\tau}\Big(\mathbf 1_{\{\tau<T\}} + \mathbf 1_{\{\tau=T\}}\big[\mathbf 1_{\{S_T\ge BS_0\}} + \tfrac{S_T}{KS_0}\mathbf 1_{\{S_T< BS_0\}}\big]\Big) \;=\; A + Y\,\mathcal B,
+\label{eq:payoff}
+\end{equation}
+where $A$ collects the discounted principal and $\mathcal B=\Delta\sum_{t_i\le\tau}e^{-rt_i}$ is the discounted coupon annuity. The value of the note under a pricing measure $\Q^M$ of model $M$ is $V^M(Y)=\E^{M}[A]+Y\,\E^M[\mathcal B]$, and since it is affine in $Y$, the \textbf{fair coupon} that sets the note to par is
+\begin{equation}
+Y^*_M=\frac{1-\E^M[A]}{\E^M[\mathcal B]}.
+\label{eq:fair}
+\end{equation}
+The \textbf{expected life} is $\E^M[\tau]$. The \textbf{benchmark note} follows \citet{farkas2022}: $T=1$ year, quarterly observations ($n=4$), $H_i=100\%$, no coupon barrier, a European knock-in barrier $B=80\%$, and $K=100\%$. All values are computed from the investor's perspective; the issuer holds the opposite position. Issuer credit risk and funding spreads are ignored, so that model differences are not confounded with credit assumptions.
+
+\subsection{Implied volatility surface}
+\label{sec:surface}
+
+Let $F(0,t)=S_0e^{(r-q)t}$ be the forward and $k=\log(K/F(0,t))$ the log-forward moneyness. The surface is represented by the total implied variance $w(k,t)=\sigma_{\text{imp}}^2(k,t)\,t$. The extended SSVI (eSSVI) parametrization of \citet{hendriksmartini2019} specifies
+\begin{equation}
+w(k,t)=\frac{\theta_t}{2}\left(1+\rho(\theta_t)\varphi(\theta_t)k+\sqrt{\big(\varphi(\theta_t)k+\rho(\theta_t)\big)^2+1-\rho(\theta_t)^2}\right),
+\label{eq:essvi}
+\end{equation}
+where $\theta_t=w(0,t)$ is the at-the-money (ATM) total variance, $\varphi$ controls the curvature of the smile and $\rho\in(-1,1)$ its skew. As in SSVI \citep{gatheraljacquier2014}, $\varphi$ is taken of power-law form, and the skew is allowed to vary with maturity:
+\begin{equation}
+\varphi(\theta)=\frac{\eta_s}{\theta^{\lambda}(1+\theta)^{1-\lambda}},\qquad \rho(\theta)=\rho_m+(\rho_0-\rho_m)e^{-a\theta}.
+\label{eq:phirho}
+\end{equation}
+The surface is free of static arbitrage if (i) each slice is free of butterfly arbitrage, which holds if and only if the density function
+\begin{equation}
+g(k,t)=\Big(1-\frac{k\,\partial_kw}{2w}\Big)^2-\frac{(\partial_kw)^2}{4}\Big(\frac1w+\frac14\Big)+\frac{\partial_{kk}w}{2}
+\label{eq:g}
+\end{equation}
+is non-negative for all $k$ \citep{gatheraljacquier2014}, and (ii) there is no calendar arbitrage, that is, $\partial_t w(k,t)\ge0$ for all $k$. \citet{hendriksmartini2019} give sufficient parameter conditions for both; in addition, both conditions are checked numerically on a grid.
+
+\paragraph{Calibration to IvyDB.} For each expiry $T_j$ in the cleaned data, the ATM total variance $\theta_{T_j}$ is read from the market at $k=0$, and the parameters $(\eta_s,\lambda,\rho_0,\rho_m,a)$ minimize the vega-weighted squared error between model and market implied volatilities,
+\begin{equation}
+\min_{\eta_s,\lambda,\rho_0,\rho_m,a}\ \sum_{j}\sum_{\ell}\nu_{j\ell}\,\big(\sigma_{\text{imp}}(k_{j\ell},T_j)-\sigma^{\text{mkt}}_{j\ell}\big)^2,
+\end{equation}
+subject to the no-arbitrage conditions; $\nu_{j\ell}$ is the Black--Scholes vega of quote $\ell$ of expiry $j$, which down-weights illiquid wings. The fit is then checked against the bid and ask implied volatilities.
+
+\paragraph{Surface used in this report.} Pending the IvyDB fit, the parameters are set to the values reported by \citet[Table 5]{farkas2022} for SPX on January 23, 2020: $\eta_s=0.6066$, $\lambda=0.5929$, $\rho_m=-0.7564$, $\rho_0=-0.4245$, $a=651.10$.\footnote{\citet{farkas2022} report these parameters but not the functional form of $\rho(\theta)$; the exponential form in \eqref{eq:phirho} is an assumption about how they enter, which the IvyDB fit will remove.} The ATM term structure is not reported, so $\theta_t=\sigma_\infty^2t-(\sigma_\infty^2-\sigma_0^2)(1-e^{-\kappa_\theta t})/\kappa_\theta$ is used with $\sigma_0=10.5\%$, $\sigma_\infty=18.5\%$ and $\kappa_\theta=1$, giving ATM volatilities of 10.9\%, 11.7\%, 12.6\%, 14.0\% and 15.6\% at one month, three months, six months, one year and two years, close to SPX levels in January 2020. The spot is $S_0=3325.54$ (IvyDB), and $r=1.60\%$ and $q=1.85\%$ are assumed flat. Figure~\ref{fig:surface}(a) shows the resulting smiles. The minimum of $g$ over $k\in[-1.5,0.8]$ and $t\in[0.01,2.5]$ is 0.25, and total variance is non-decreasing in $t$ at every grid point, so the surface is free of static arbitrage on the grid.
+
+\begin{figure}[!htb]
+\centering
+\includegraphics[width=\textwidth]{figs/surface.pdf}
+\caption{(a) eSSVI implied volatility smiles for SPX on January 23, 2020 (parameters of \citealp{farkas2022}, assumed ATM term structure). (b) The Dupire local volatility implied by the surface.}
+\label{fig:surface}
+\end{figure}
+
+\subsection{Models}
+
+All models are written under the pricing measure $\Q$ in terms of the log-forward moneyness $X_t=\log(S_t/F(0,t))$, which removes the drift due to rates and dividends.
+
+\paragraph{Black--Scholes.} With constant volatility $\sigma$, $dX_t=-\tfrac12\sigma^2dt+\sigma\,dW_t$. The model cannot reproduce the smile and is used only to validate the pricing engines, since prices are available in closed form for special cases.
+
+\paragraph{Local volatility.} The LV model is $dX_t=-\tfrac12\sigma_{LV}^2(t,X_t)\,dt+\sigma_{LV}(t,X_t)\,dW_t$. Dupire's formula expresses the local variance in terms of the total implied variance \citep[eq.~1.10]{gatheral2006}:
+\begin{equation}
+\sigma_{LV}^2(t,k)=\frac{\partial_t w}{1-\frac{k}{w}\partial_kw+\frac14\left(-\frac14-\frac1w+\frac{k^2}{w^2}\right)(\partial_kw)^2+\frac12\partial_{kk}w}.
+\label{eq:dupire}
+\end{equation}
+The denominator equals $g$ in \eqref{eq:g} and the numerator is non-negative on an arbitrage-free surface, which is why the surface must be free of arbitrage: violations produce negative or undefined local variances. The derivatives in \eqref{eq:dupire} are evaluated by central differences of the analytic surface \eqref{eq:essvi}, and $\sigma_{LV}$ is tabulated on a $400\times461$ grid in $(t,k)$ with bilinear interpolation (Figure~\ref{fig:surface}(b)).
+
+\paragraph{Heston stochastic volatility.} In the \citet{heston1993} model the instantaneous variance $V_t$ is a mean-reverting square-root process:
+\begin{equation}
+dX_t=-\tfrac12V_t\,dt+\sqrt{V_t}\,dW^S_t,\qquad dV_t=\kappa(\theta-V_t)\,dt+\eta\sqrt{V_t}\,dW^V_t,\qquad d\langle W^S,W^V\rangle_t=\rho\,dt.
+\label{eq:heston}
+\end{equation}
+The parameters used are those of \citet[Table 6]{farkas2022} for SPX on January 23, 2020: $\kappa=3.7764$, $\theta=0.0365$, $\eta=0.9555$, $\rho=-0.7946$, $V_0=0.0141$. The Feller condition $2\kappa\theta\ge\eta^2$ is violated ($0.276<0.913$), so the variance process can reach zero, which the discretization must handle.
+
+\paragraph{Heston local-stochastic volatility.} The LSV model multiplies the Heston volatility by a leverage function $L(t,S)$:
+\begin{equation}
+dX_t=-\tfrac12L^2(t,X_t)V_t\,dt+L(t,X_t)\sqrt{V_t}\,dW^S_t,
+\label{eq:lsv}
+\end{equation}
+with $V_t$ as in \eqref{eq:heston}. By Gy\"ongy's mimicking theorem \citep{gyongy1986}, the one-dimensional marginal distributions of $X_t$, and therefore all vanilla option prices, coincide with those of the LV model if and only if the conditional expected instantaneous variance matches the local variance:
+\begin{equation}
+L^2(t,x)\,\E^{\Q}\big[V_t\mid X_t=x\big]=\sigma_{LV}^2(t,x)\quad\Longleftrightarrow\quad L(t,x)=\frac{\sigma_{LV}(t,x)}{\sqrt{\E^{\Q}[V_t\mid X_t=x]}}.
+\label{eq:leverage}
+\end{equation}
+The difficulty is that the conditional expectation depends on the joint law of $(X_t,V_t)$, which itself depends on $L$ at earlier times, so \eqref{eq:leverage} is a non-linear (McKean) condition that has no closed form. It is solved forward in time by simulation, following \citet{vanderstoep2014}:
+\begin{enumerate}[leftmargin=1.5em, itemsep=0.1em]
+\item Simulate $N_c$ paths of $(X,V)$ from $X_0=0$, $V_0$, on a daily grid $t_m=m\,\delta t$. At $t_0$, $\E[V_0\mid X_0]=V_0$, so $L^2(0,x)=\sigma_{LV}^2(0,x)/V_0$.
+\item At each $t_m$, sort the paths by $X_{t_m}$ and divide them into $\ell$ bins of equal size. In bin $b$, estimate $\bar x_b$ and $\bar v_b$, the averages of $X$ and $V$, so that $\bar v_b\approx\E[V_{t_m}\mid X_{t_m}=\bar x_b]$.
+\item Interpolate $\bar v_b$ linearly in $\bar x_b$ (flat outside the range of the bins), set $L^2(t_m,x)=\sigma_{LV}^2(t_m,x)/\hat\E[V_{t_m}\mid X_{t_m}=x]$ on a grid of $x$, and store it.
+\item Advance all paths from $t_m$ to $t_{m+1}$ using $L(t_m,\cdot)$, and repeat.
+\end{enumerate}
+The report uses $N_c=2^{18}$ paths and $\ell=200$ bins. Pricing is then done with independent paths and the stored leverage function, which avoids the bias that would arise from reusing the calibration paths. Because both LV and LSV are calibrated to the same surface, any difference between them in the price or hedging cost of an autocallable comes only from their different dynamics. Moreover, since the leverage function adjusts automatically, the parameters of the stochastic component can be varied while the fit to vanilla options stays fixed, which is how RQ1(b) is answered. As $\eta\to0$, $V_t$ becomes deterministic and the LSV model collapses to LV, which provides a convergence test.
+
+\subsection{Simulation}
+
+\paragraph{Discretization.} All models are simulated on a daily grid ($\delta t=1/252$). Under LV, $X$ is advanced by a log-Euler step. Under Heston and LSV, the variance is advanced with the quadratic-exponential (QE) scheme of \citet{andersen2008}, which samples $V_{t+\delta t}$ from a moment-matched distribution, remains non-negative, and handles the violated Feller condition. The spot step uses the identity $\int_t^{t+\delta t}\sqrt{V_s}\,dW^V_s=\eta^{-1}\big(V_{t+\delta t}-V_t-\kappa\theta\delta t+\kappa\int_t^{t+\delta t}V_sds\big)$ to obtain the component correlated with the variance, with the leverage frozen over the step and the integrated variance approximated by the trapezoidal rule $\bar V\delta t$, $\bar V=\tfrac12(V_t+V_{t+\delta t})$:
+\begin{equation}
+X_{t+\delta t}=X_t-\tfrac12L^2\bar V\delta t+\frac{L\rho}{\eta}\big(V_{t+\delta t}-V_t-\kappa\theta\delta t+\kappa\bar V\delta t\big)+L\sqrt{(1-\rho^2)\bar V\delta t}\;Z,\qquad Z\sim N(0,1).
+\end{equation}
+Antithetic variates are used under BS and LV. Comparisons between models use common random-number seeds and the same time grid.
+
+\paragraph{Estimators.} For $N$ simulated paths, the fair coupon \eqref{eq:fair} is estimated by $\hat Y^*=(1-\bar A)/\bar{\mathcal B}$, where $\bar A$ and $\bar{\mathcal B}$ are sample means of the per-path quantities in \eqref{eq:payoff}. Its standard error follows from the delta method applied to the paired samples: $\widehat{\mathrm{se}}(\hat Y^*)=\mathrm{sd}\big((1-A_j)-\hat Y^*\mathcal B_j\big)/(\sqrt N\,\bar{\mathcal B})$. Call probabilities, the knock-in probability and the expected life are sample frequencies and means. All pricing runs use $N=2^{18}$ paths unless stated otherwise.
+
+\subsection{Finite-difference pricer and hedge ratios under LV}
+
+With a European barrier, the LV value of the note before redemption depends only on $(t,X_t)$ and solves the backward PDE
+\begin{equation}
+\partial_tV+\tfrac12\sigma_{LV}^2(t,x)\,(\partial_{xx}V-\partial_xV)-rV=0
+\end{equation}
+between observation dates, with terminal condition $V(T,x)=Y\Delta+\mathbf 1_{\{s\ge B\}}+\tfrac sK\mathbf 1_{\{s<B\}}$, where $s=S_T/S_0=e^{x+(r-q)T}$, and jump conditions $V(t_i^-,x)=Y\Delta+\mathbf 1_{\{s\ge H_i\}}+\mathbf 1_{\{s<H_i\}}V(t_i^+,x)$ on each observation date. The PDE is solved by Crank--Nicolson on a uniform grid of 1,500 points in $x\in[-2.5,1.2]$ with four time steps per day. Two standard remedies for the discontinuities at the barriers are applied: payoff indicators are averaged over each grid cell, and the scheme restarts with four fully implicit steps after every discontinuity \citep{rannacher1984}. The PDE yields the LV value and, through $\partial V/\partial S=\partial_xV/S$, the LV delta at every node. It is used both to validate the Monte Carlo engine and as the source of hedge ratios.
+
+\subsection{Hedging experiments}
+\label{sec:hedgemethod}
+
+The issuer sells the note at par with the coupon $Y^*_A$ that is fair under its model $A$, and hedges by trading the index (and, in the delta--vega case, a listed at-the-money option). Let $D_t$ be the number of index units held per unit of notional, $C_t$ the cash account, and $P_t=C_t+D_tS_t$ the portfolio. The portfolio is self-financing: between rebalancing dates, cash accrues at $r$ and the index position earns the dividend yield $q$; at a rebalancing date, the change in $D$ is financed from cash, net of a proportional transaction cost $c$ times the traded notional; and on each observation date the coupon is paid from the portfolio. The \textbf{hedging error} is the discounted portfolio value at redemption net of the final payment,
+\begin{equation}
+\mathrm{HE}=e^{-r\tau}\big(P_\tau-R_\tau\big),\qquad R_\tau=\begin{cases}1 & \tau<T,\\ \mathbf 1_{\{S_T\ge BS_0\}}+\frac{S_T}{KS_0}\mathbf 1_{\{S_T<BS_0\}} & \tau=T,\end{cases}
+\label{eq:he}
+\end{equation}
+with $P_0=V^A(Y^*_A)=1$; a positive value is a gain to the issuer. The delta hedge sets $D_t=\partial V^A/\partial S$ evaluated at the current state.
+
+\paragraph{The mean is a pricing quantity; the risk is a hedging quantity.} The following identity organizes the interpretation of the cross-model experiments.
+
+\begin{proposition}
+Suppose the market follows model $B$ with pricing measure $\Q^B$, under which the discounted index with reinvested dividends is a martingale, and the issuer runs any self-financing strategy in the index and cash (without transaction costs), starting from $P_0=V^A(Y)$. Then
+\[\E^{\Q^B}[\mathrm{HE}]=V^A(Y)-V^B(Y).\]
+\end{proposition}
+
+\begin{proof}
+The discounted gains from trading are a stochastic integral against a $\Q^B$-martingale and therefore have zero expectation (the strategies used here are bounded, so the integral is a true martingale). The discounted payments to the investor have expectation $V^B(Y)$ by definition, and the initial portfolio value is $V^A(Y)$.
+\end{proof}
+
+\noindent Under the pricing measure, the average hedging error is therefore determined by the pricing gap, whatever the hedge ratios. The choice of hedge model affects only the dispersion and tail of HE, which is why RQ2 focuses on these. Under the real-world measure $\P$, the expected trading gains are no longer zero: they depend on the risk premia embedded in realized paths, such as the variance risk premium. This is the role of the bootstrap described next.
+
+\paragraph{Cross-model design.} Market paths are generated from model $B$ and the hedge is computed from model $A$, for all four combinations of $A,B\in\{\text{LV},\text{LSV}\}$. When $A=B$, the remaining error comes only from rebalancing at discrete intervals and from transaction costs; when $A\ne B$, the additional error measures the cost of misspecification. This report presents the two combinations with $A=\text{LV}$, whose hedge ratios come from the PDE; LSV hedge ratios require a two-dimensional pricer in $(t,X,V)$ and are part of the spring plan (Section~\ref{sec:roadmap}). The experiments use 40,000 paths, daily or weekly rebalancing (with mandatory rebalancing on observation dates), and transaction costs of $c=0$ or 1 bp of traded notional.
+
+\paragraph{Bootstrap robustness check (spring).} The midterm proposed a single historical backtest in which the benchmark note is issued at regular intervals and hedged along the realized index path. As noted in feedback on the midterm, this delivers essentially one draw from a path distribution that the calibrated models already describe. It is replaced by a stationary block bootstrap \citep{politisromano1994}: daily pairs of SPX log returns and changes in the 30-day ATM implied volatility from January 2017 to August 2025 are resampled in blocks of geometrically distributed length (mean 20 trading days), which preserves volatility clustering and the spot--volatility correlation. Each bootstrapped path is rescaled to the ATM level of the calibration date and used as a market path in the hedging experiments. Because the paths are resampled from history rather than generated by either model, this produces a distribution of hedging errors under real-world dynamics, in which neither model is correct, and measures how much of each model's in-model hedging performance survives outside the model.
+
+\subsection{Semi-static hedging by conic optimization (spring)}
+
+An alternative to dynamic hedging is to buy, at inception, a portfolio of listed options whose payoffs resemble the note's, and to trade dynamically only to cover what remains. The note's components suggest building blocks: puts near the knock-in barrier mirror the investor's short put, and narrow call spreads around the autocall level approximate the note's digital redemption. Given $J$ candidate options with payoffs $h_j$ and prices $p_j$, and $N$ simulated paths, the hedge weights $u\in\mathbb R^J$ solve
+\begin{equation}
+\min_{u}\ \frac1N\sum_{k=1}^N\big(\Pi_k-u^\top h_k\big)^2+\gamma\sum_j s_j|u_j|\quad\text{s.t.}\quad |u_j|\le\bar u_j,\ \ u^\top p\le\bar p,
+\end{equation}
+where $s_j$ is the half-spread of option $j$. The problem is a second-order cone program \citep{lobo1998, boyd2004}. A tail-focused variant replaces the squared error by the CVaR of the hedging shortfall \citep{rockafellar2000}, which is linear-programming representable, and a robust variant minimizes the larger of the objectives computed on LV and on LSV paths, which remains convex. The autocall feature complicates any static hedge, because options that outlive the note leave the issuer exposed after an early redemption \citep{kimlim2019}. The hedge is therefore first restricted to options expiring on observation dates and then re-optimized on each observation date.
+
+\subsection{Validation plan}
+
+Each component is validated before it is used: (i) the Black--Scholes engines against closed-form values (and, once implemented, the \citet{deng2011} example); (ii) LV against the input surface by repricing vanillas and against the LV coupon of \citet{farkas2022}; (iii) LSV against the same surface, and against LV in the limit $\eta\to0$; and (iv) the direction and size of the LV--LSV gap against \citet{farkas2022}.
+
+%=====================================================================
+\section{Results}
+\label{sec:results}
+%=====================================================================
+
+All results in this section are for SPX on January 23, 2020, using the surface and Heston parameters described in Section~\ref{sec:method}. Because the ATM term structure and rates are assumed rather than fitted, coupon levels should be read as preliminary; the comparisons between models, which share the same surface, are the substantive results.
+
+\subsection{Validation of the pricing engines}
+
+\paragraph{Black--Scholes.} Table~\ref{tab:bs} compares the engines with $\sigma=20\%$. For a note with a single observation at $T=1$, the fair coupon has a closed form, since $\E[A]=e^{-rT}\big(N(d_2)+e^{(r-q)T}N(-d_1)\big)$ with $d_{1,2}=\big(\log(1/B)+(r-q\pm\tfrac12\sigma^2)T\big)/(\sigma\sqrt T)$. The PDE reproduces it to within 0.01 bp, and the Monte Carlo estimate is within 1.3 standard errors. For the quarterly benchmark structure, the PDE and Monte Carlo agree to within one standard error. Under Black--Scholes, 47.8\% of notes are called on the first observation date and the expected life is 0.57 years.
+
+\begin{table}[!htb]
+\centering\small
+\begin{tabular}{lccc}
+\toprule
+Fair coupon $Y^*$ (\% p.a.), BS with $\sigma=20\%$ & Closed form & PDE & Monte Carlo (s.e.)\\
+\midrule
+One observation at $T=1$ & 5.9846 & 5.9847 & 5.9976 (0.0102)\\
+Quarterly observations (benchmark) & -- & 7.8009 & 7.8147 (0.0151)\\
+\bottomrule
+\end{tabular}
+\caption{Validation of the pricing engines under Black--Scholes ($r=1.60\%$, $q=1.85\%$, $B=80\%$, $H=100\%$). Monte Carlo uses $4\times2^{18}$ paths with daily steps.}
+\label{tab:bs}
+\end{table}
+
+\paragraph{Vanilla repricing under LV and LSV.} Table~\ref{tab:vanilla} reports the error in implied volatility when European options are priced by simulation under each calibrated model and compared with the input surface. Under LV, errors are below 11 bp of volatility for strikes between 80\% and 120\% at all three maturities, with a larger error only for the deep out-of-the-money 70\% put at three months. Under LSV, errors are of similar size at six months and one year in the 90--110\% region, but larger in the short-dated wings (up to 42 bp at three months for the 80\% strike, and 132 bp for the 70\% strike). The regions that matter most for the benchmark note, the 100\% strike on observation dates and the 80\% strike at one year, are reproduced to within 16 bp. The larger short-dated wing errors reflect noise in the binning estimator of $\E[V\mid X]$ where few paths fall, visible in the irregular leverage function of Figure~\ref{fig:leverage}; the particle method of \citet{guyonhl2012} and kernel regression are the planned remedies.
+
+\begin{table}[!htb]
+\centering\small
+\begin{tabular}{lrrrrrr}
+\toprule
+Strike $K/F$ & 70\% & 80\% & 90\% & 100\% & 110\% & 120\%\\
+\midrule
+LV, 3M & 73.4 & 10.8 & 6.0 & 8.1 & 10.1 & $-5.1$\\
+LV, 6M & 16.0 & 2.5 & 1.0 & 4.4 & 4.3 & 1.4\\
+LV, 1Y & 15.4 & 8.1 & 3.5 & 0.7 & 1.3 & 1.2\\
+\addlinespace
+LSV, 3M & 132.1 & 41.7 & 16.7 & 5.5 & 17.4 & 23.0\\
+LSV, 6M & 10.9 & 11.9 & 6.6 & 4.0 & 3.1 & 21.0\\
+LSV, 1Y & 32.4 & 15.1 & 6.8 & 5.5 & 4.9 & 3.7\\
+\bottomrule
+\end{tabular}
+\caption{Model minus surface implied volatility (bp of volatility) for European calls priced by simulation ($2^{18}$ paths) under the calibrated LV and LSV models.}
+\label{tab:vanilla}
+\end{table}
+
+\begin{figure}[!htb]
+\centering
+\begin{minipage}{0.49\textwidth}\centering
+\includegraphics[width=\textwidth]{figs/leverage.pdf}
+\caption{Calibrated leverage function $L(t,S_t)$ at four dates. Values below 1 reduce the Heston volatility where $\E[V_t\mid S_t]$ exceeds the local variance.}
+\label{fig:leverage}
+\end{minipage}\hfill
+\begin{minipage}{0.49\textwidth}\centering
+\includegraphics[width=\textwidth]{figs/tenor.pdf}
+\caption{Fair coupon by maturity under LV and LSV (95\% confidence intervals), with the LV coupons of \citet[Table 2]{farkas2022} for reference.}
+\label{fig:tenor}
+\end{minipage}
+\end{figure}
+
+\paragraph{Convergence of LSV to LV.} With the vol-of-variance scaled down to 2\% of its calibrated value, the recalibrated LSV model gives a benchmark fair coupon of 6.946\% (s.e.\ 0.038\%), statistically indistinguishable from the LV coupon of 6.920\% (s.e.\ 0.038\%) computed with the same random seed. The Monte Carlo LV coupon also agrees with the PDE value of 6.912\% to within one standard error, so the LV engines are mutually consistent.
+
+\paragraph{Comparison with \citet{farkas2022}.} The LV fair coupon of the benchmark note, 6.91\%, is 28 bp below the 7.19\% reported by \citet{farkas2022}. Across maturities (Figure~\ref{fig:tenor}), the LV coupons follow the same hump-shaped term structure as theirs, peaking at eighteen months, and lie 9 to 32 bp below. Since the smile parameters are taken from their paper, the remaining gap is most plausibly due to the assumed ATM term structure and rates; this will be resolved by the IvyDB fit.
+
+\subsection{RQ1: LV versus LSV prices of the benchmark note}
+
+Table~\ref{tab:bench} compares the benchmark note under LV, pure Heston, and Heston LSV. The LSV fair coupon is 5.80\%, which is 112 bp per annum below the LV coupon of 6.92\%. Equivalently, a note issued at the LV coupon is worth $1.0051$ under LSV, a value gap of $50.5$ bp of notional (s.e.\ 1.5 bp), which is in line with the average of about 60 bp that \citet{farkas2022} report for the one-year SPX benchmark over 2017--2020. The direction confirms their main finding: the LSV dynamics make the note more valuable to the investor, so an issuer using LV over-pays the coupon. Pure Heston lies in between, but it does not reproduce the vanilla surface, so its coupon reflects a different marginal distribution and is not directly comparable.
+
+The models differ less in call probabilities than in coupons. The first-date call probability is 63\% under both LV and LSV, and the expected life is nearly identical (0.450 versus 0.458 years). The main difference is in the distribution of outcomes beyond the first date: LSV has lower call probabilities on the second and third dates, a higher probability of surviving to maturity (20.9\% versus 19.0\%), and a \emph{lower} probability of knock-in (5.7\% versus 7.0\%). Since the investor is short the knock-in put, a lower knock-in probability makes the note more valuable, and this is a major source of the coupon difference. The mechanism is instructive, because both models have the same distribution of $S_T$: the knock-in probability differs only through paths that end below the barrier but were called earlier. Under LV, an index that has risen above the autocall level has low local volatility (Figure~\ref{fig:surface}(b)), so it rarely falls by 20\% afterwards. Under LSV, the variance is not tied to the spot level, so paths that were high on an early observation date are more likely to end below the barrier. These paths are called rather than knocked in, which lowers the knock-in probability under LSV. This is the forward-skew effect described by \citet{bergomi2016}, made concrete for the autocallable.
+
+\begin{table}[!htb]
+\centering\small
+\begin{tabular}{lccccccc}
+\toprule
+ & $Y^*$ (\% p.a.) & \multicolumn{4}{c}{Redemption probability (\%)} & Knock-in & $\E[\tau]$\\
+\cmidrule(lr){3-6}
+Model & (s.e.) & $t_1$ & $t_2$ & $t_3$ & $T$ & prob.\ (\%) & (years)\\
+\midrule
+Local volatility & 6.920 (0.038) & 63.0 & 12.7 & 5.3 & 19.0 & 7.0 & 0.450\\
+Heston LSV & 5.800 (0.034) & 63.4 & 11.0 & 4.7 & 20.9 & 5.7 & 0.458\\
+Heston (unfitted) & 6.209 (0.036) & 64.0 & 11.1 & 4.5 & 20.4 & 6.0 & 0.453\\
+\bottomrule
+\end{tabular}
+\caption{Benchmark note (1 year, quarterly, autocall 100\%, European knock-in 80\%) on SPX, January 23, 2020; $2^{18}$ paths per model. ``$T$'' is the probability of surviving to maturity. The LSV value of the note at the LV coupon is $V^{LSV}(Y^*_{LV})-1=50.5$ bp of notional (s.e.\ 1.5 bp); the PDE LV coupon is 6.912\%.}
+\label{tab:bench}
+\end{table}
+
+\paragraph{Dependence on maturity.} The coupon gap grows with maturity, from 32 bp per annum at six months to 109 bp at one year and 126--128 bp at eighteen months and two years (Figure~\ref{fig:tenor}). Longer notes have more observation dates on which forward-skew effects accumulate. The gap in expected life also widens with maturity, from essentially zero at six months to 0.03 years at two years, with LSV notes living longer. This agrees with the finding of \citet{farkas2022} that the LV--LSV difference increases with the observation tenor.
+
+\paragraph{Dependence on the variance parameters.} Figure~\ref{fig:sens} shows the value gap, $V^{LSV}(Y^*_{LV})-1$, as the vol-of-variance and the correlation are varied, with the leverage function recalibrated each time so that all vanilla prices stay fixed. The gap increases with $\eta$, from 12 bp at a quarter of the calibrated value to 51 bp at the calibrated value, and then flattens (61 and 62 bp at 1.25 and 1.5 times the calibrated value). It decreases as the correlation rises towards zero, from 51 bp at $\rho=-0.80$ to 28 bp at $\rho=0$. Both directions agree with \citet{farkas2022}. The fact that a gap of 28 bp remains at $\rho=0$ shows that vol-of-vol alone, without spot--volatility correlation, accounts for over half of the effect at the calibrated parameters. The flattening at high $\eta$ is a new observation that requires further investigation; one candidate explanation is that at high vol-of-variance the variance process spends more time near zero (the Feller condition is violated more strongly), which limits further changes in the forward smile.
+
+\begin{figure}[!htb]
+\centering
+\includegraphics[width=\textwidth]{figs/sens.pdf}
+\caption{LSV value of the benchmark note issued at the LV fair coupon, minus par, as the vol-of-variance $\eta$ (left) and the spot--variance correlation $\rho$ (right) are varied; the leverage function is recalibrated for each point. Dashed lines mark calibrated values. Monte Carlo standard errors are about 1.5 bp.}
+\label{fig:sens}
+\end{figure}
+
+\subsection{RQ2: first cross-model hedging results}
+
+Table~\ref{tab:hedge} reports the distribution of the hedging error \eqref{eq:he} when the issuer sells the benchmark note at the LV coupon and delta-hedges with LV deltas from the PDE, under two market models. Figure~\ref{fig:hedge} shows the two distributions with daily rebalancing, and Figure~\ref{fig:delta} shows the LV delta profile that drives them.
+
+\paragraph{Correct specification.} When the market follows LV, the mean hedging error is 0.8 bp (s.e.\ 0.5 bp), statistically zero, as the proposition requires. The standard deviation of 95.5 bp with daily rebalancing is the cost of discrete hedging of a payoff with discontinuities. It rises by a factor of 1.5, to 145.3 bp, with weekly rebalancing, confirming that this component is a discretization error \citep{leland1985}. A transaction cost of 1 bp of traded notional reduces the mean by 4.3 bp, consistent with a turnover of 4.3 times notional.
+
+\paragraph{Misspecification.} When the market follows LSV, the same strategy loses 53.3 bp on average (s.e.\ 1.2 bp), consistent with the pricing gap of 50.5 bp (s.e.\ 1.5 bp) predicted by the proposition. More importantly for risk management, the distribution widens sharply: the standard deviation is 246.1 bp, 2.6 times that under correct specification, and the 5\% expected shortfall is $-791$ bp against $-206$ bp, 3.8 times larger. Rebalancing more often barely helps: moving from weekly to daily rebalancing reduces the standard deviation only from 262.0 to 246.1 bp under LSV, compared with 145.3 to 95.5 bp under LV. The excess dispersion is thus a model error, not a discretization error, and it cannot be removed by trading more frequently with the wrong hedge ratios.
+
+\paragraph{Decomposition by outcome.} Table~\ref{tab:outcome} splits the hedging error by outcome. The losses are concentrated on notes that survive to maturity above the barrier. Under LSV these are 15.3\% of paths, with an average hedging error of $-380$ bp and a standard deviation of 400 bp; under LV, the corresponding figures are 12.0\%, $-40$ bp and 198 bp. Notes called early contribute little in either model (mean $-5$ bp under LSV). Notes that knock in show average gains for the issuer (159 bp under LSV and 51 bp under LV). The asymmetry between the two non-called outcomes points to the region just above the knock-in barrier near maturity, where the LV delta peaks (Figure~\ref{fig:delta}) and the LV and LSV models disagree most about the conditional smile. Attributing these profits and losses to gamma, vanna and volga terms is the next step of the analysis.
+
+\begin{table}[!htb]
+\centering\small
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{llrrrrrr}
+\toprule
+Market & Rebal., cost & Mean (s.e.) & Std.\ dev. & 5\% q. & 1\% q. & 5\% ES & Turnover\\
+\midrule
+LV & daily, 0 bp & 0.8 (0.5) & 95.5 & $-72.6$ & $-256.7$ & $-205.8$ & 4.3\\
+LV & weekly, 0 bp & $-0.2$ (0.7) & 145.3 & $-152.3$ & $-492.7$ & $-359.0$ & 2.2\\
+LV & daily, 1 bp & $-3.5$ (0.5) & 95.5 & $-80.9$ & $-271.8$ & $-216.5$ & 4.3\\
+\addlinespace
+LSV & daily, 0 bp & $-53.3$ (1.2) & 246.1 & $-528.5$ & $-979.8$ & $-791.3$ & 3.5\\
+LSV & weekly, 0 bp & $-52.8$ (1.3) & 262.0 & $-540.0$ & $-991.1$ & $-808.8$ & 2.0\\
+LSV & daily, 1 bp & $-56.8$ (1.2) & 246.4 & $-534.3$ & $-986.5$ & $-798.1$ & 3.5\\
+\bottomrule
+\end{tabular}
+\caption{Discounted hedging error (bp of notional; positive is a gain to the issuer) of a short benchmark note sold at the LV fair coupon and delta-hedged with LV deltas. 40,000 paths per row; ES is the expected shortfall (mean of the worst 5\%); turnover is the traded index notional per unit of note notional.}
+\label{tab:hedge}
+
+\vspace{0.8em}
+\begin{tabular}{lccc}
+\toprule
+Share / mean / s.d. & Called early & Matured $\ge B$ & Knocked in\\
+\midrule
+LV market & 81.0\% / 2.4 / 25.2 & 12.0\% / $-39.5$ / 198.3 & 7.0\% / 50.6 / 223.7\\
+LSV market & 79.0\% / $-5.1$ / 102.6 & 15.3\% / $-379.8$ / 399.7 & 5.7\% / 159.2 / 351.9\\
+\bottomrule
+\end{tabular}
+\captionof{table}{Hedging error by contract outcome (bp of notional), daily LV delta hedging, no transaction costs.}
+\label{tab:outcome}
+\end{table}
+
+\begin{figure}[!htb]
+\centering
+\includegraphics[width=\textwidth]{figs/hedge_hist.pdf}
+\caption{Distribution of the discounted hedging error with daily LV delta hedging when the market follows LV (blue) or Heston LSV (orange). Dashed lines are the means; values beyond the axis range are collected in the end bins.}
+\label{fig:hedge}
+\end{figure}
+
+\begin{figure}[!htb]
+\centering
+\includegraphics[width=0.5\textwidth]{figs/delta.pdf}
+\caption{LV delta of the benchmark note (sensitivity of note value to $S/S_0$) at five dates. Above the autocall level the delta is close to zero; near maturity it peaks just above the 80\% knock-in barrier, reflecting the digital repayment.}
+\label{fig:delta}
+\end{figure}
+
+\subsection{Discussion and open questions}
+
+The first results support the premise of the thesis. The pricing gap between LV and LSV is large relative to typical structuring margins, it reproduces the direction and order of magnitude reported by \citet{farkas2022}, and it translates one-for-one into an expected hedging loss for an LV issuer if the market follows LSV. The hedging results add something the pricing literature does not show: the cost of misspecification is not only a shift in the mean, which could be reserved for, but a much wider and more left-skewed distribution of outcomes that more frequent rebalancing does not cure. Several questions arise from these results. (i) How much of the excess dispersion is removed by hedging with LSV deltas, or by adding a vega hedge with a listed option? (ii) What drives the large losses on notes that mature above the barrier, and can options struck near the barrier and expiring at maturity, as in the semi-static hedge of RQ3, neutralize them? (iii) Does the flattening of the gap at high vol-of-variance persist across calibration dates? (iv) How do these conclusions change under bootstrapped real-world paths, where the expected trading gains also reflect the variance risk premium?
+
+%=====================================================================
+\section{Roadmap to the Spring Interim Report (February 26, 2027)}
+\label{sec:roadmap}
+%=====================================================================
+
+\begin{table}[H]
+\centering\small
+\begin{tabular}{p{2.3cm}p{12.6cm}}
+\toprule
+Weeks of & Milestone and justification\\
+\midrule
+Dec.\ 15 -- Jan.\ 4 & \textbf{IvyDB surface.} Fit eSSVI to the cleaned January 23, 2020 quotes with implied forwards and dividends; check against bid--ask; rerun Sections~5.1--5.3 on the fitted surface. Removes the main caveat of this report (assumed ATM term structure, rates and $\rho(\theta)$ form). Implement the \citet{deng2011} example as an external validation.\\
+Jan.\ 4 -- Jan.\ 18 & \textbf{Better leverage function.} Replace binning with kernel regression or the particle method of \citet{guyonhl2012}; target vanilla errors below 10 bp in the 80--120\% region at all maturities (Table~\ref{tab:vanilla}). Calibrate Heston to the surface ourselves rather than using published parameters.\\
+Jan.\ 18 -- Feb.\ 1 & \textbf{LSV hedge ratios and delta--vega hedging.} Implement LSV deltas and vegas (two-dimensional ADI finite-difference pricer in $(t,X,V)$, with Monte Carlo and common random numbers as a check), complete the four-cell cross-model design, and add delta--vega hedging with a listed one-year ATM option. P\&L attribution into delta, gamma, vanna and volga to explain the outcome decomposition. Answers RQ2 in simulation.\\
+Feb.\ 1 -- Feb.\ 15 & \textbf{Regimes and features.} Repeat calibration and pricing on the \citet{farkas2022} regime dates and on 2022--2025 dates; vary observation frequency, barrier level and step-down. Answers RQ1(a)--(c). Build the stationary block bootstrap on 2017--2025 data and run the hedging strategies on bootstrapped paths.\\
+Feb.\ 15 -- Feb.\ 26 & \textbf{Semi-static hedge prototype and writing.} Solve the SOCP and robust variants with CVXPY on simulated paths for the benchmark note (RQ3, first results). Practitioner conversations with ORF alumni working on autocallable pricing and fair value (introductions offered by the research group leader). Write the interim report.\\
+\bottomrule
+\end{tabular}
+\caption{Plan to the spring interim report. The conic-optimization prototype, originally scheduled for December 30, has been moved to February so that it builds on LSV hedge ratios and on the hedging framework validated in this report.}
+\end{table}
+
+\noindent\textbf{Risks and mitigations.} The two-dimensional LSV pricer is the most demanding item; the fallback is Monte Carlo Greeks with common random numbers and the call-spread smoothing of the barriers, at a higher computational cost. If the IvyDB fit reveals that the eSSVI form fits poorly in the short end, short maturities will be excluded from the fit, since the benchmark note's first observation is at three months. Possible extensions, to be pursued only if the core questions are answered, include worst-of notes on SPX, NDX and RUT, for which the decorrelation effect of \citet{decolkuppinger2019} and local-correlation models \citep{langnau2010, guyon2013} become central; this is better suited to a separate follow-up paper than to the thesis itself.
+
+%=====================================================================
+\section{Self-Evaluation and Reflection}
+%=====================================================================
+
+\paragraph{Progress against the midterm roadmap.} The midterm set six milestones for the period to December 30.
+\begin{itemize}[leftmargin=1.5em, itemsep=0.15em]
+\item \emph{Assess access to OptionMetrics (Nov.\ 2): completed.} Access through WRDS is confirmed for all required tables, and coverage was checked year by year (Table~\ref{tab:coverage}). This step also exposed practical issues (text-typed numeric fields, missing forwards) that would otherwise have silently corrupted the filters.
+\item \emph{Black--Scholes Monte Carlo engine and \citet{deng2011} values (Nov.\ 16): partly completed.} The engine is complete and validated against closed-form values and an independent PDE, but the specific \citet{deng2011} example has not been reproduced yet, because their exact note terms still need to be implemented.
+\item \emph{eSSVI fit and Dupire LV, \citet{farkas2022} coupon (Nov.\ 23): partly completed.} The surface, arbitrage checks and LV model are implemented, and the LV coupon is within 28 bp of the published value, but on published rather than self-fitted surface parameters.
+\item \emph{Heston and LSV calibration, Greeks with smoothing (Nov.\ 30): mostly completed.} The LSV leverage function is calibrated and passes the vanilla and convergence tests, using published Heston parameters. Greeks are available under LV from the PDE; smoothed Monte Carlo Greeks are not yet implemented.
+\item \emph{First cross-model hedging experiment (Dec.\ 15): half completed.} Two of the four cells (LV hedge in LV and LSV markets) are done, with clear results; LSV hedge ratios are outstanding.
+\item \emph{Conic-optimization prototype (Dec.\ 30): not started}, and moved to February as noted in feedback on the midterm.
+\end{itemize}
+
+\paragraph{What was most difficult.} The leverage function was, as expected, the hardest part. A first version produced vanilla errors that looked acceptable at one year but were much larger at six months, and it took time to understand that the binning estimator is noisy precisely in the wings, where few paths fall, and that more paths reduce but do not remove this problem. The second difficulty was the data: the pipeline from raw quotes to a clean surface involves many small decisions (forwards, dividends, settlement types) whose errors are silent. Less visible in this writeup is the time spent making the engines agree with each other: the PDE initially disagreed with the closed-form value by 3 bp until the barrier discontinuities were averaged over grid cells, which is a small fix but required understanding where the error came from.
+
+\paragraph{What has not worked out, and what I would do differently.} The main shortfall is that the results rest on published surface parameters and an assumed ATM term structure rather than on my own IvyDB fit. Using published parameters as a bridge made it possible to build and validate the entire downstream pipeline, but in hindsight I would have prioritized the surface fit before the hedging experiments, since every number depends on it. I also underestimated how much the hedging question depends on having hedge ratios for both models; LSV hedge ratios turned out to require a separate two-dimensional pricer rather than a small extension.
+
+\paragraph{How the project has changed.} The feedback on the midterm led to two changes in design. First, the research questions are now posed within a single simulation framework, which makes clear what each experiment measures. Second, the historical backtest has been replaced by a bootstrap, and working through why led to the proposition in Section~\ref{sec:hedgemethod}: under the pricing measure, the mean hedging error is determined by prices alone, so the interesting hedging questions are about dispersion and tails, and a real-world measure is needed only to study the mean. This has sharpened the focus of the thesis on hedging risk rather than hedging cost alone. The first results suggest that the main finding may be that the cost of using the wrong model is a much riskier P\&L distribution rather than just a lower average.
+
+%=====================================================================
+\begin{thebibliography}{99}
+\setlength{\itemsep}{0.15em}\small
+
+\bibitem[Alm et~al.(2013)]{alm2013} Alm, T., Harrach, B., Harrach, D. and Keller, M. (2013). A Monte Carlo pricing algorithm for autocallables that allows for stable differentiation. \emph{Journal of Computational Finance}, 17, 43--70.
+\bibitem[Andersen(2008)]{andersen2008} Andersen, L. (2008). Simple and efficient simulation of the Heston stochastic volatility model. \emph{Journal of Computational Finance}, 11(3), 1--42.
+\bibitem[Bergomi(2016)]{bergomi2016} Bergomi, L. (2016). \emph{Stochastic Volatility Modeling}. CRC Press.
+\bibitem[Bergstresser(2008)]{bergstresser2008} Bergstresser, D. (2008). The retail market for structured notes: Issuance patterns and performance, 1995--2008. Working paper.
+\bibitem[Bertsimas et~al.(2001)]{bertsimas2001} Bertsimas, D., Kogan, L. and Lo, A. W. (2001). Hedging derivative securities and incomplete markets: An $\epsilon$-arbitrage approach. \emph{Operations Research}, 49(3), 372--397.
+\bibitem[Bouzoubaa and Osseiran(2010)]{bouzoubaa2010} Bouzoubaa, M. and Osseiran, A. (2010). \emph{Exotic Options and Hybrids: A Guide to Structuring, Pricing and Trading}. Wiley.
+\bibitem[Boyd and Vandenberghe(2004)]{boyd2004} Boyd, S. and Vandenberghe, L. (2004). \emph{Convex Optimization}. Cambridge University Press.
+\bibitem[Buehler et~al.(2019)]{buehler2019} Buehler, H., Gonon, L., Teichmann, J. and Wood, B. (2019). Deep hedging. \emph{Quantitative Finance}, 19(8), 1271--1291.
+\bibitem[De~Col and Kuppinger(2019)]{decolkuppinger2019} De Col, A. and Kuppinger, P. (2019). The interplay between stochastic volatility and correlations in equity autocallables. \emph{Risk}, February 2019. SSRN working paper 3228065.
+\bibitem[Deng et~al.(2011)]{deng2011} Deng, G., Mallett, J. and McCann, C. (2011). Modeling autocallable structured products. \emph{Journal of Derivatives \& Hedge Funds}, 17(4), 326--340.
+\bibitem[Derman et~al.(1995)]{derman1995} Derman, E., Ergener, D. and Kani, I. (1995). Static options replication. \emph{Journal of Derivatives}, 2(4), 78--95.
+\bibitem[Derman and Kani(1994)]{dermankani1994} Derman, E. and Kani, I. (1994). Riding on a smile. \emph{Risk}, 7, 32--39.
+\bibitem[Dupire(1994)]{dupire1994} Dupire, B. (1994). Pricing with a smile. \emph{Risk}, 7, 18--20.
+\bibitem[Farkas et~al.(2022)]{farkas2022} Farkas, W., Ferrari, F. and Ulrych, U. (2022). Pricing autocallables under local-stochastic volatility. \emph{Frontiers of Mathematical Finance}, 1(4), 575--610.
+\bibitem[Fries and Joshi(2011)]{friesjoshi2011} Fries, C. P. and Joshi, M. S. (2011). Perturbation stable conditional analytic Monte-Carlo pricing scheme for autocallable products. \emph{International Journal of Theoretical and Applied Finance}, 14, 197--219.
+\bibitem[Gatheral(2006)]{gatheral2006} Gatheral, J. (2006). \emph{The Volatility Surface: A Practitioner's Guide}. Wiley.
+\bibitem[Gatheral and Jacquier(2014)]{gatheraljacquier2014} Gatheral, J. and Jacquier, A. (2014). Arbitrage-free SVI volatility surfaces. \emph{Quantitative Finance}, 14(1), 59--71.
+\bibitem[Guillaume(2015)]{guillaume2015} Guillaume, T. (2015). Autocallable structured products. \emph{Journal of Derivatives}, 22, 73--94.
+\bibitem[Guyon(2013)]{guyon2013} Guyon, J. (2013). A new class of local correlation models. SSRN working paper 2283419.
+\bibitem[Guyon and Henry-Labord\`ere(2012)]{guyonhl2012} Guyon, J. and Henry-Labord\`ere, P. (2012). Being particular about calibration. \emph{Risk}, 25, 88--93.
+\bibitem[Gy\"ongy(1986)]{gyongy1986} Gy\"ongy, I. (1986). Mimicking the one-dimensional marginal distributions of processes having an It\^o differential. \emph{Probability Theory and Related Fields}, 71(4), 501--516.
+\bibitem[Hagan et~al.(2002)]{hagan2002} Hagan, P., Kumar, D., Lesniewski, A. and Woodward, D. (2002). Managing smile risk. \emph{Wilmott Magazine}, September, 84--108.
+\bibitem[Henderson and Pearson(2011)]{hendersonpearson2011} Henderson, B. J. and Pearson, N. D. (2011). The dark side of financial innovation: A case study of the pricing of a retail financial product. \emph{Journal of Financial Economics}, 100(2), 227--247.
+\bibitem[Hendriks and Martini(2019)]{hendriksmartini2019} Hendriks, S. and Martini, C. (2019). The extended SSVI volatility surface. \emph{Journal of Computational Finance}, 22, 25--39.
+\bibitem[Heston(1993)]{heston1993} Heston, S. L. (1993). A closed-form solution for options with stochastic volatility with applications to bond and currency options. \emph{Review of Financial Studies}, 6(2), 327--343.
+\bibitem[Jex et~al.(1999)]{jex1999} Jex, M., Henderson, R. and Wang, D. (1999). Pricing exotics under the smile. \emph{Risk}, 12, 72--75.
+\bibitem[Kim and Lim(2019)]{kimlim2019} Kim, K.-K. and Lim, D.-Y. (2019). A recursive method for static replication of autocallable structured products. \emph{Quantitative Finance}, 19, 647--661.
+\bibitem[Langnau(2010)]{langnau2010} Langnau, A. (2010). Introduction into ``local correlation'' modelling. arXiv:0909.3441.
+\bibitem[Leland(1985)]{leland1985} Leland, H. E. (1985). Option pricing and replication with transactions costs. \emph{Journal of Finance}, 40(5), 1283--1301.
+\bibitem[Lobo et~al.(1998)]{lobo1998} Lobo, M. S., Vandenberghe, L., Boyd, S. and Lebret, H. (1998). Applications of second-order cone programming. \emph{Linear Algebra and its Applications}, 284, 193--228.
+\bibitem[Politis and Romano(1994)]{politisromano1994} Politis, D. N. and Romano, J. P. (1994). The stationary bootstrap. \emph{Journal of the American Statistical Association}, 89(428), 1303--1313.
+\bibitem[Rannacher(1984)]{rannacher1984} Rannacher, R. (1984). Finite element solution of diffusion problems with irregular data. \emph{Numerische Mathematik}, 43, 309--327.
+\bibitem[Rebonato(2004)]{rebonato2004} Rebonato, R. (2004). \emph{Volatility and Correlation: The Perfect Hedger and the Fox}, 2nd ed. Wiley.
+\bibitem[Rockafellar and Uryasev(2000)]{rockafellar2000} Rockafellar, R. T. and Uryasev, S. (2000). Optimization of conditional value-at-risk. \emph{Journal of Risk}, 2(3), 21--41.
+\bibitem[Salon(2019)]{salon2019} Salon, G. (2019). Equity autocalls and vanna negative carries: Pricing and hedging with a simple add-on. SSRN working paper.
+\bibitem[Sherif(2019)]{sherif2019} Sherif, N. (2019). Calling out autocallable pricing. \emph{Risk.net}, February 2019.
+\bibitem[SPi(2026)]{spi2026} Structured Products Intelligence (SPi) (2026). 2025 global issuance figures, as reported in Waystone, ``Waystone supports Calamos debut of world's first autocallable UCITS ETF.'' \url{https://www.waystone.com}
+\bibitem[van~der Stoep et~al.(2014)]{vanderstoep2014} van der Stoep, A. W., Grzelak, L. A. and Oosterlee, C. W. (2014). The Heston stochastic-local volatility model: Efficient Monte Carlo simulation. \emph{International Journal of Theoretical and Applied Finance}, 17, 1450045.
+\end{thebibliography}
+
+\end{document}
